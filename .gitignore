@@ -1,0 +1,7 @@
+# local data, not for git
+gallery/gallery_data/
+gallery/RecycleBin/
+mplayer/player_config.json
+mplayer/player_data.json
+__pycache__/
+*.pyc

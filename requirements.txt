@@ -1,0 +1,7 @@
+# Everything below is optional. The apps run on the standard library alone.
+pillow    # gallery: photo thumbnails + EXIF "date taken"
+mutagen   # mplayer: embedded cover art from MP3/FLAC/M4A
+
+# Not pip packages (install with your OS package manager):
+#   ffmpeg   -> gallery video thumbnails
+#   yt-dlp   -> gallery video downloads (pip install yt-dlp also works)
