@@ -5,3 +5,4 @@ mutagen   # mplayer: embedded cover art from MP3/FLAC/M4A
 # Not pip packages (install with your OS package manager):
 #   ffmpeg   -> gallery video thumbnails
 #   yt-dlp   -> gallery video downloads (pip install yt-dlp also works)
+pycryptodome  # mplayer: import Musicolet backups straight from the player

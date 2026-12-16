@@ -8,7 +8,7 @@ Phone: python server.py --host 0.0.0.0   (then open http://<your-pc-ip>:8000)
 Optional (for real embedded cover art):  pip install mutagen
 Without mutagen you still get folder.jpg / cover.jpg, or an auto-generated cover.
 """
-import argparse, csv, datetime, hashlib, html, io, json, mimetypes, os, re, threading, webbrowser, zipfile
+import argparse, csv, datetime, hashlib, html, io, json, mimetypes, os, re, shutil, sqlite3, subprocess, tempfile, threading, time, webbrowser, zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -20,7 +20,10 @@ EXTS = {".mp3", ".m4a", ".flac", ".ogg", ".opus", ".wav"}
 COVER_NAMES = ("cover", "folder", "front", "album", "artwork")
 COVER_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
-state = {"dir": "", "tracks": [], "ver": 0}
+state = {"dir": "", "tracks": [], "mtimes": [], "ver": 0}
+FFMPEG = shutil.which("ffmpeg")
+YTDLP = shutil.which("yt-dlp")
+jobs = {}
 lock = threading.Lock()
 
 
@@ -38,15 +41,21 @@ def scan(folder):
             if os.path.splitext(n)[1].lower() in EXTS:
                 files.append(os.path.join(root, n))
     files.sort(key=lambda p: natkey(os.path.relpath(p, folder)))
+    mt = []
+    for p in files:
+        try:
+            mt.append(int(os.path.getmtime(p)))
+        except OSError:
+            mt.append(0)
     with lock:
-        state.update(dir=folder, tracks=files, ver=state["ver"] + 1)
+        state.update(dir=folder, tracks=files, mtimes=mt, ver=state["ver"] + 1)
     CFG.write_text(json.dumps({"dir": folder}))
     return files
 
 
 def track_list():
     return [{"id": i, "title": os.path.splitext(os.path.basename(p))[0],
-             "folder": os.path.basename(os.path.dirname(p))}
+             "folder": os.path.basename(os.path.dirname(p)), "mtime": state["mtimes"][i]}
             for i, p in enumerate(state["tracks"])]
 
 
@@ -150,12 +159,64 @@ def parse_file(name, raw, out):
         return False
 
 
+MKEY = b"JSTMUSIC_2"   # Musicolet encrypts every backup file with this fixed Blowfish key
+
+
+def _mdec(raw):
+    try:
+        from Crypto.Cipher import Blowfish
+    except ImportError:
+        raise ValueError("Musicolet backups need one extra package: pip install pycryptodome")
+    d = Blowfish.new(MKEY, Blowfish.MODE_ECB).decrypt(raw)
+    n = d[-1] if d else 0
+    return d[:-n] if 1 <= n <= 8 else d
+
+
+def _mtitle(uri):
+    name = parse_qs(urlparse(uri).query).get("p_dn", [None])[0] or os.path.basename(uri.replace("\\", "/"))
+    return os.path.splitext(name)[0].lower()
+
+
+def musicolet_convert(files):
+    """files: {basename: bytes} from a Musicolet backup zip -> this player's data format."""
+    uniq = lambda seq: list(dict.fromkeys(seq))
+    out = {"favs": [], "plists": {}, "stats": {}}
+    if "0.favs" in files:
+        out["favs"] = uniq(_mtitle(u) for u in json.loads(_mdec(files["0.favs"]))["S_P"])
+    for name, raw in files.items():
+        if name.endswith(".mpl"):
+            out["plists"][name[:-4]] = uniq(_mtitle(u) for u in json.loads(_mdec(raw))["S_P"])
+    if "0.qstk" in files:
+        for n, qd in enumerate(json.loads(_mdec(files["0.qstk"])).get("S0_PQ", [])):
+            songs = uniq(_mtitle(u) for u in (qd.get("S0_PQ_OQS") or {}).get("S_P", []))
+            if songs:
+                out["plists"][f"Queue - {qd.get('S0_PQ_T') or n + 1}"] = songs
+    if "DB_SONGS_LOG" in files:
+        fd, tmp = tempfile.mkstemp(suffix=".db")
+        os.write(fd, _mdec(files["DB_SONGS_LOG"]))
+        os.close(fd)
+        db = sqlite3.connect(tmp)
+        try:
+            for p, plays, last in db.execute("SELECT COL_PATH,COL_NUM_PLAYED,COL_LAST_PLAYED FROM TABLE_SONGS WHERE COL_NUM_PLAYED>0"):
+                k = _mtitle(p)
+                o = out["stats"].get(k, {"plays": 0, "last": 0})
+                out["stats"][k] = {"plays": o["plays"] + plays, "last": max(o["last"], int(last or 0))}
+        finally:
+            db.close()
+            os.unlink(tmp)
+    return out
+
+
 def import_blob(name, raw):
     out = {"favs": [], "plists": {}, "stats": {}}
     ok = skipped = 0
     if zipfile.is_zipfile(io.BytesIO(raw)):
         with zipfile.ZipFile(io.BytesIO(raw)) as z:
             infos = [i for i in z.infolist() if not i.is_dir() and i.file_size < 50_000_000]
+            names = {os.path.basename(i.filename) for i in infos}
+            if names & {"0.favs", "0.qstk", "DB_SONGS_LOG"} or any(n.endswith(".mpl") for n in names):   # Musicolet backup
+                data = musicolet_convert({os.path.basename(i.filename): z.read(i) for i in infos})
+                return {"data": data, "files": 1, "skipped": 0, "source": "musicolet"}
             if any(os.path.basename(i.filename) == "data.json" for i in infos):  # our own backup
                 infos = [i for i in infos if os.path.basename(i.filename) == "data.json"]
             for i in infos:
@@ -187,6 +248,46 @@ def build_zip(d):
             safe = re.sub(r'[\\/:*?"<>|]+', "_", name) or "playlist"
             z.writestr(f"playlists/{safe}.m3u8", "#EXTM3U\n" + "\n".join(paths.get(k, k) for k in items) + "\n")
     return buf.getvalue()
+
+
+def yt_info(url):
+    if not YTDLP:
+        raise ValueError("yt-dlp is not installed on the server")
+    o = subprocess.run([YTDLP, "-J", "--no-playlist", "--color", "never", url], capture_output=True, text=True, timeout=120)
+    if o.returncode:
+        raise ValueError((o.stderr.strip().splitlines() or ["yt-dlp failed"])[-1][:200])
+    j = json.loads(o.stdout)
+    dur, fm = j.get("duration") or 0, j.get("formats") or []
+    sz = lambda f: f.get("filesize") or f.get("filesize_approx") or (int((f.get("abr") or f.get("tbr")) * 125 * dur) if (f.get("abr") or f.get("tbr")) and dur else 0)
+    aud = [f for f in fm if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")]
+    best = lambda ext: max([sz(f) for f in aud if f.get("ext") == ext] or [0])
+    return {"title": j.get("title", ""), "duration": dur, "m4a": best("m4a"), "opus": best("webm")}
+
+
+def yt_download(job, url, dest, fmt, q):
+    cmd = [YTDLP, "--no-playlist", "--newline", "--color", "never", "--progress-template",
+           "download:%(progress._percent_str)s|%(progress._speed_str)s|%(progress._eta_str)s",
+           "-o", os.path.join(dest, "%(title).120B.%(ext)s")]
+    if fmt == "mp3":
+        cmd += ["-f", "bestaudio/best", "-x", "--audio-format", "mp3", "--audio-quality", f"{q}K"]
+    elif FFMPEG:
+        cmd += ["-f", "bestaudio[ext=%s]/bestaudio" % ("m4a" if fmt == "m4a" else "webm"), "-x", "--audio-format", fmt]
+    else:  # no ffmpeg: keep the original stream
+        cmd += ["-f", "bestaudio[ext=%s]/bestaudio" % ("m4a" if fmt == "m4a" else "webm")]
+    if FFMPEG and fmt in ("mp3", "m4a"):
+        cmd += ["--embed-thumbnail", "--convert-thumbnails", "jpg", "--add-metadata"]
+    try:
+        p = subprocess.Popen(cmd + [url], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, stdin=subprocess.DEVNULL)
+        for line in p.stdout:
+            if line.startswith("download:"):
+                a = (line[9:].strip().split("|") + ["", ""])[:3]
+                job.update(pct=a[0].strip(), speed=a[1].strip(), eta=a[2].strip())
+            elif line.strip():
+                job["log"] = line.strip()[:200]
+        p.wait()
+        job["state"] = "done" if p.returncode == 0 else "error"
+    except Exception as e:
+        job.update(state="error", log=str(e))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -221,7 +322,11 @@ class Handler(BaseHTTPRequestHandler):
             if p in ("/", "/index.html"):
                 self.reply(200, (HERE / "player.html").read_bytes(), "text/html; charset=utf-8")
             elif p == "/api/config":
-                self.json({"dir": state["dir"], "ver": state["ver"], "tracks": track_list(), "data": load_data()})
+                dirs = sorted({os.path.dirname(p) for p in state["tracks"]} | ({state["dir"]} if state["dir"] else set()))[:300]
+                self.json({"dir": state["dir"], "ver": state["ver"], "tracks": track_list(), "data": load_data(),
+                           "ytdlp": bool(YTDLP), "ffmpeg": bool(FFMPEG), "dirs": dirs})
+            elif p.startswith("/api/ytjob/"):
+                self.json(jobs.get(p.rsplit("/", 1)[1], {"state": "error", "log": "Unknown job"}))
             elif p.startswith("/api/audio/"):
                 self.audio(self.track(p.rsplit("/", 1)[1]))
             elif p.startswith("/api/cover/"):
@@ -242,6 +347,20 @@ class Handler(BaseHTTPRequestHandler):
                 json.loads(raw)
                 DATA.write_bytes(raw)
                 self.json({"ok": True})
+            elif p == "/api/ytinfo":
+                self.json(yt_info(str(json.loads(raw).get("url", "")).strip()))
+            elif p == "/api/ytdl":
+                b = json.loads(raw)
+                dest = os.path.realpath(b.get("dir", ""))
+                root = os.path.realpath(state["dir"] or "\0")
+                if not YTDLP or not os.path.isdir(dest) or not (dest == root or dest.startswith(root + os.sep)) or b.get("fmt") not in ("mp3", "m4a", "opus"):
+                    return self.json({"error": "yt-dlp missing, or bad folder/format"}, 400)
+                if b["fmt"] == "mp3" and not FFMPEG:
+                    return self.json({"error": "MP3 needs ffmpeg installed. Pick M4A or Opus instead."}, 400)
+                jid = str(int(time.time() * 1000))
+                jobs[jid] = {"state": "running", "pct": "0%", "speed": "", "eta": "", "log": ""}
+                threading.Thread(target=yt_download, args=(jobs[jid], str(b["url"]), dest, b["fmt"], int(b.get("q") or 192)), daemon=True).start()
+                self.json({"id": jid})
             elif p == "/api/export":
                 self.reply(200, build_zip(json.loads(raw)), "application/zip")
             elif p == "/api/import":
